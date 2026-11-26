@@ -1,3 +1,4 @@
+
 name: Build Android APK from any repository ZIP
 
 on:
@@ -20,30 +21,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract the newest ZIP containing a Godot project
+      - name: Find and extract newest ZIP containing a Godot project
         id: project
         shell: bash
         run: |
           set -euo pipefail
+
           EXTRACT_ROOT="$RUNNER_TEMP/godot-projects"
           mkdir -p "$EXTRACT_ROOT"
           PROJECT_DIR=""
           INDEX=0
 
-          # Search recursively through the repository, newest ZIP first.
           while IFS= read -r -d '' entry; do
             candidate="${entry#* }"
             INDEX=$((INDEX + 1))
             work="$EXTRACT_ROOT/candidate_$INDEX"
 
             echo "Checking ZIP: $candidate"
+
             if ! unzip -tq "$candidate" >/dev/null 2>&1; then
               echo "Skipping invalid ZIP: $candidate"
               continue
             fi
 
-            # Reject unsafe archive paths before extraction.
             unsafe=0
+
             while IFS= read -r member; do
               case "$member" in
                 /*|../*|*/../*|*/..)
@@ -60,7 +62,9 @@ jobs:
 
             mkdir -p "$work"
             unzip -q "$candidate" -d "$work"
+
             project_file="$(find "$work" -type f -name project.godot -print -quit || true)"
+
             if [ -n "$project_file" ]; then
               PROJECT_DIR="$(dirname "$project_file")"
               echo "Selected ZIP: $candidate"
@@ -69,77 +73,97 @@ jobs:
             fi
 
             rm -rf "$work"
-          done < <(find "$GITHUB_WORKSPACE" \
-            -type d \( -name .git -o -name .godot \) -prune -o \
-            -type f -iname '*.zip' -printf '%T@ %p\0' | sort -z -rn)
+
+          done < <(
+            find "$GITHUB_WORKSPACE" \
+              -type d \( -name .git -o -name .godot \) -prune -o \
+              -type f -iname '*.zip' -printf '%T@ %p\0' |
+              sort -z -rn
+          )
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "No ZIP anywhere in the repository contained a project.godot file." >&2
+            echo "No ZIP containing project.godot was found." >&2
             exit 1
           fi
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Install matching Godot 4.4.1 and Android export templates
+      - name: Install Godot 4.4.1 and export templates
         shell: bash
         run: |
           set -euo pipefail
+
           GODOT_VERSION="4.4.1"
           RELEASE_TAG="${GODOT_VERSION}-stable"
           RELEASE_BASE="https://github.com/godotengine/godot-builds/releases/download/${RELEASE_TAG}"
           GODOT_DIR="$RUNNER_TEMP/godot"
           TEMPLATE_DEST="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+
           mkdir -p "$GODOT_DIR" "$TEMPLATE_DEST"
 
-          # Use the official Godot builds mirror. TuxFamily downloads can return
-          # a tiny HTML/error response instead of the actual TPZ archive.
+          echo "Downloading Godot..."
+
           curl --fail --location --retry 5 --retry-delay 2 --retry-all-errors \
             --output "$GODOT_DIR/godot.zip" \
             "$RELEASE_BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+
           unzip -tq "$GODOT_DIR/godot.zip"
           unzip -q "$GODOT_DIR/godot.zip" -d "$GODOT_DIR/bin"
+
           GODOT_BIN="$(find "$GODOT_DIR/bin" -type f -name 'Godot_v*_linux.x86_64' -print -quit)"
+
           if [ -z "$GODOT_BIN" ]; then
-            echo "Could not find the Godot Linux executable in its archive." >&2
+            echo "Godot executable was not found." >&2
             exit 1
           fi
+
           chmod +x "$GODOT_BIN"
           "$GODOT_BIN" --version
+
+          echo "Downloading export templates..."
 
           curl --fail --location --retry 5 --retry-delay 2 --retry-all-errors \
             --output "$GODOT_DIR/templates.tpz" \
             "$RELEASE_BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
 
-          # Check that the download is a real, non-truncated TPZ before unzip.
           TEMPLATE_BYTES="$(stat -c '%s' "$GODOT_DIR/templates.tpz")"
+
           if [ "$TEMPLATE_BYTES" -lt 1000000 ]; then
-            echo "Export templates download is unexpectedly small (${TEMPLATE_BYTES} bytes)." >&2
+            echo "Templates download is invalid or too small: ${TEMPLATE_BYTES} bytes" >&2
             file "$GODOT_DIR/templates.tpz" || true
             head -c 500 "$GODOT_DIR/templates.tpz" || true
             exit 1
           fi
+
           unzip -tq "$GODOT_DIR/templates.tpz"
+
           mkdir -p "$GODOT_DIR/templates-unpacked"
           unzip -q "$GODOT_DIR/templates.tpz" -d "$GODOT_DIR/templates-unpacked"
 
           VERSION_FILE="$(find "$GODOT_DIR/templates-unpacked" -type f -name version.txt -print -quit)"
+
           if [ -z "$VERSION_FILE" ]; then
-            echo "The export templates archive does not contain version.txt." >&2
+            echo "Templates version file not found." >&2
             exit 1
           fi
+
           TEMPLATE_VERSION="$(head -n 1 "$VERSION_FILE" | tr -d '\r')"
+
           if [[ "$TEMPLATE_VERSION" != "${GODOT_VERSION}.stable"* ]]; then
-            echo "Template version mismatch: expected ${GODOT_VERSION}.stable, got ${TEMPLATE_VERSION}." >&2
+            echo "Template version mismatch: $TEMPLATE_VERSION" >&2
             exit 1
           fi
 
           TEMPLATE_SOURCE="$(dirname "$VERSION_FILE")"
+
           if [ ! -f "$TEMPLATE_SOURCE/android_debug.apk" ] || [ ! -f "$TEMPLATE_SOURCE/android_release.apk" ]; then
-            echo "Android export templates are missing from the downloaded package." >&2
+            echo "Android templates are missing." >&2
             exit 1
           fi
+
           cp -a "$TEMPLATE_SOURCE"/. "$TEMPLATE_DEST"/
-          echo "Installed export templates for $TEMPLATE_VERSION in $TEMPLATE_DEST"
+
+          echo "Templates installed: $TEMPLATE_VERSION"
           echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
 
       - name: Set up Java 17
@@ -151,16 +175,17 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK components required by Godot 4.4
+      - name: Install Android SDK dependencies
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
+
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+
           sdkmanager \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0" \
-            "cmdline-tools;latest" \
             "cmake;3.10.2.4988404" \
             "ndk;23.2.8568313"
 
@@ -168,11 +193,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           test -x "$JAVA_HOME/bin/java"
           test -x "$ANDROID_HOME/platform-tools/adb"
+
           echo "Java: $JAVA_HOME"
           echo "Android SDK: $ANDROID_HOME"
+
           java -version
+          sdkmanager --version
 
       - name: Import project resources
         shell: bash
@@ -180,17 +209,29 @@ jobs:
           PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
         run: |
           set -euo pipefail
-          "$GODOT_BIN" --headless --editor --path "$PROJECT_DIR" --import
 
-      - name: Export debug APK
+          "$GODOT_BIN" \
+            --headless \
+            --editor \
+            --path "$PROJECT_DIR" \
+            --import
+
+      - name: Export Android Debug APK
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
         run: |
           set -euo pipefail
-          "$GODOT_BIN" --headless --path "$PROJECT_DIR" \
-            --export-debug "Android" "$RUNNER_TEMP/PocketModelStudio.apk"
+
+          "$GODOT_BIN" \
+            --headless \
+            --path "$PROJECT_DIR" \
+            --export-debug "Android" \
+            "$RUNNER_TEMP/PocketModelStudio.apk"
+
           test -s "$RUNNER_TEMP/PocketModelStudio.apk"
+
+          echo "APK successfully generated."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -199,4 +240,4 @@ jobs:
           path: ${{ runner.temp }}/PocketModelStudio.apk
           if-no-files-found: error
           retention-days: 14
-          
+          w
