@@ -15,7 +15,7 @@ permissions:
 jobs:
   android-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -201,18 +201,84 @@ jobs:
           java -version
           sdkmanager --version
 
-      - name: Import project resources
+      - name: Enable Android ETC2 ASTC texture compression
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
         run: |
           set -euo pipefail
 
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          project = Path(os.environ["PROJECT_DIR"])
+          config = project / "project.godot"
+
+          if not config.exists():
+              raise SystemExit("project.godot not found")
+
+          lines = config.read_text(encoding="utf-8").splitlines()
+
+          section = "[rendering]"
+          setting = "textures/vram_compression/import_etc2_astc"
+
+          start = None
+          end = len(lines)
+
+          for i, line in enumerate(lines):
+              if line.strip() == section:
+                  start = i
+                  for j in range(i + 1, len(lines)):
+                      if re.fullmatch(r"\s*\[[^\]]+\]\s*", lines[j]):
+                          end = j
+                          break
+                  break
+
+          if start is None:
+              if lines and lines[-1].strip():
+                  lines.append("")
+              lines.extend([
+                  section,
+                  f"{setting}=true"
+              ])
+          else:
+              found = False
+
+              for i in range(start + 1, end):
+                  if re.match(r"^\s*" + re.escape(setting) + r"\s*=", lines[i]):
+                      lines[i] = f"{setting}=true"
+                      found = True
+
+              if not found:
+                  lines.insert(end, f"{setting}=true")
+
+          config.write_text(
+              "\n".join(lines).rstrip() + "\n",
+              encoding="utf-8"
+          )
+
+          print("Android ETC2/ASTC compression enabled.")
+          PY
+
+      - name: Import project resources
+        shell: bash
+        timeout-minutes: 20
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          rm -rf "$PROJECT_DIR/.godot/imported"
+
           "$GODOT_BIN" \
             --headless \
             --editor \
             --path "$PROJECT_DIR" \
             --import
+
+          echo "Project import completed."
 
       - name: Create or repair Android export preset
         shell: bash
@@ -388,14 +454,11 @@ jobs:
           ensure_section(root_header, root_defaults)
           ensure_section(options_header, option_defaults)
 
-          # Use prebuilt APK templates, not Gradle.
           set_key(options_header, "gradle_build/use_gradle_build", "false")
 
-          # These options are invalid when Gradle Build is disabled.
           remove_key(options_header, "gradle_build/min_sdk")
           remove_key(options_header, "gradle_build/target_sdk")
 
-          # Force valid Android package information.
           set_key(options_header, "package/unique_name", '"com.example.pocketmodelstudio"')
           set_key(options_header, "package/name", '"Pocket Model Studio"')
 
@@ -429,6 +492,7 @@ jobs:
 
       - name: Export Android Debug APK
         shell: bash
+        timeout-minutes: 15
         env:
           PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
         run: |
