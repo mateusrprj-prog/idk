@@ -231,16 +231,19 @@ jobs:
 
           lines = config.read_text(encoding="utf-8").splitlines() if config.exists() else []
 
-          sections = []
-          for i, line in enumerate(lines):
-              match = re.fullmatch(r"\[([^\]]+)\]", line.strip())
-              if match:
-                  sections.append((match.group(1), i))
+          def get_sections():
+              result = []
+              for i, line in enumerate(lines):
+                  match = re.fullmatch(r"\[([^\]]+)\]", line.strip())
+                  if match:
+                      result.append((match.group(1), i))
+              return result
 
+          sections = get_sections()
           android_index = None
           preset_indexes = []
 
-          for position, (section, start) in enumerate(sections):
+          for pos, (section, start) in enumerate(sections):
               match = re.fullmatch(r"preset\.(\d+)", section)
               if not match:
                   continue
@@ -248,7 +251,7 @@ jobs:
               index = int(match.group(1))
               preset_indexes.append(index)
 
-              end = sections[position + 1][1] if position + 1 < len(sections) else len(lines)
+              end = sections[pos + 1][1] if pos + 1 < len(sections) else len(lines)
               block = "\n".join(lines[start + 1:end])
 
               name = re.search(r'(?m)^name\s*=\s*"([^"]*)"', block)
@@ -263,9 +266,6 @@ jobs:
 
           if android_index is None:
               android_index = max(preset_indexes, default=-1) + 1
-              print(f"Creating Android preset {android_index}")
-          else:
-              print(f"Repairing Android preset {android_index}")
 
           root_header = f"[preset.{android_index}]"
           options_header = f"[preset.{android_index}.options]"
@@ -293,13 +293,11 @@ jobs:
           option_defaults = [
               'custom_template/debug=""',
               'custom_template/release=""',
-              'gradle_build/use_gradle_build=true',
+              'gradle_build/use_gradle_build=false',
               'gradle_build/gradle_build_directory=""',
               'gradle_build/android_source_template=""',
               'gradle_build/compress_native_libraries=false',
               'gradle_build/export_format=0',
-              'gradle_build/min_sdk="24"',
-              'gradle_build/target_sdk="34"',
               'architectures/armeabi-v7a=false',
               'architectures/arm64-v8a=true',
               'architectures/x86=false',
@@ -311,12 +309,7 @@ jobs:
           ]
 
           def ensure_section(header, defaults):
-              global lines
-
-              starts = [
-                  i for i, line in enumerate(lines)
-                  if line.strip() == header
-              ]
+              starts = [i for i, line in enumerate(lines) if line.strip() == header]
 
               if not starts:
                   if lines and lines[-1].strip():
@@ -346,12 +339,69 @@ jobs:
               if missing:
                   lines[end:end] = missing
 
+          def set_key(header, key, value):
+              sections = get_sections()
+              start = None
+              end = len(lines)
+
+              for pos, (section, line_index) in enumerate(sections):
+                  if section == header:
+                      start = line_index
+                      if pos + 1 < len(sections):
+                          end = sections[pos + 1][1]
+                      break
+
+              if start is None:
+                  if lines and lines[-1].strip():
+                      lines.append("")
+                  lines.append(header)
+                  lines.append(f"{key}={value}")
+                  return
+
+              pattern = re.compile(r"^\s*" + re.escape(key) + r"\s*=")
+              found = False
+
+              for i in range(start + 1, end):
+                  if pattern.match(lines[i]):
+                      lines[i] = f"{key}={value}"
+                      found = True
+
+              if not found:
+                  lines.insert(end, f"{key}={value}")
+
+          def remove_key(header, key):
+              sections = get_sections()
+
+              for pos, (section, start) in enumerate(sections):
+                  if section != header:
+                      continue
+
+                  end = sections[pos + 1][1] if pos + 1 < len(sections) else len(lines)
+                  pattern = re.compile(r"^\s*" + re.escape(key) + r"\s*=")
+
+                  for i in range(end - 1, start, -1):
+                      if pattern.match(lines[i]):
+                          del lines[i]
+
+                  break
+
           ensure_section(root_header, root_defaults)
           ensure_section(options_header, option_defaults)
 
+          # Use prebuilt APK templates, not Gradle.
+          set_key(options_header, "gradle_build/use_gradle_build", "false")
+
+          # These options are invalid when Gradle Build is disabled.
+          remove_key(options_header, "gradle_build/min_sdk")
+          remove_key(options_header, "gradle_build/target_sdk")
+
+          # Force valid Android package information.
+          set_key(options_header, "package/unique_name", '"com.example.pocketmodelstudio"')
+          set_key(options_header, "package/name", '"Pocket Model Studio"')
+
           config.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
-          print("Android export preset is ready:")
+          print("Android export preset repaired:")
           print(config.read_text(encoding="utf-8"))
           PY
 
@@ -368,6 +418,12 @@ jobs:
           grep -Fq 'name="Android"' "$PRESET"
           grep -Fq 'platform="Android"' "$PRESET"
           grep -Fq 'include_filter=' "$PRESET"
+          grep -Fq 'gradle_build/use_gradle_build=false' "$PRESET"
+
+          if grep -Eq 'gradle_build/(min_sdk|target_sdk)=' "$PRESET"; then
+            echo "Invalid Min SDK or Target SDK override remains in preset." >&2
+            exit 1
+          fi
 
           echo "Android export preset validated."
 
