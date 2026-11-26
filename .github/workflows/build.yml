@@ -129,9 +129,8 @@ jobs:
           TEMPLATE_BYTES="$(stat -c '%s' "$GODOT_DIR/templates.tpz")"
 
           if [ "$TEMPLATE_BYTES" -lt 1000000 ]; then
-            echo "Templates download is invalid or too small: ${TEMPLATE_BYTES} bytes" >&2
+            echo "Invalid templates download: ${TEMPLATE_BYTES} bytes" >&2
             file "$GODOT_DIR/templates.tpz" || true
-            head -c 500 "$GODOT_DIR/templates.tpz" || true
             exit 1
           fi
 
@@ -199,9 +198,6 @@ jobs:
           test -x "$JAVA_HOME/bin/java"
           test -x "$ANDROID_HOME/platform-tools/adb"
 
-          echo "Java: $JAVA_HOME"
-          echo "Android SDK: $ANDROID_HOME"
-
           java -version
           sdkmanager --version
 
@@ -217,6 +213,163 @@ jobs:
             --editor \
             --path "$PROJECT_DIR" \
             --import
+
+      - name: Create or repair Android export preset
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          project = Path(os.environ["PROJECT_DIR"])
+          config = project / "export_presets.cfg"
+
+          lines = config.read_text(encoding="utf-8").splitlines() if config.exists() else []
+
+          sections = []
+          for i, line in enumerate(lines):
+              match = re.fullmatch(r"\[([^\]]+)\]", line.strip())
+              if match:
+                  sections.append((match.group(1), i))
+
+          android_index = None
+          preset_indexes = []
+
+          for position, (section, start) in enumerate(sections):
+              match = re.fullmatch(r"preset\.(\d+)", section)
+              if not match:
+                  continue
+
+              index = int(match.group(1))
+              preset_indexes.append(index)
+
+              end = sections[position + 1][1] if position + 1 < len(sections) else len(lines)
+              block = "\n".join(lines[start + 1:end])
+
+              name = re.search(r'(?m)^name\s*=\s*"([^"]*)"', block)
+              platform = re.search(r'(?m)^platform\s*=\s*"([^"]*)"', block)
+
+              if name and name.group(1) == "Android":
+                  android_index = index
+                  break
+
+              if platform and platform.group(1) == "Android":
+                  android_index = index
+
+          if android_index is None:
+              android_index = max(preset_indexes, default=-1) + 1
+              print(f"Creating Android preset {android_index}")
+          else:
+              print(f"Repairing Android preset {android_index}")
+
+          root_header = f"[preset.{android_index}]"
+          options_header = f"[preset.{android_index}.options]"
+
+          root_defaults = [
+              'name="Android"',
+              'platform="Android"',
+              'runnable=true',
+              'advanced_options=false',
+              'dedicated_server=false',
+              'custom_features=""',
+              'export_filter="all_resources"',
+              'include_filter=""',
+              'exclude_filter=""',
+              'export_path=""',
+              'patches=PackedStringArray()',
+              'encryption_include_filters=""',
+              'encryption_exclude_filters=""',
+              'seed=0',
+              'encrypt_pck=false',
+              'encrypt_directory=false',
+              'script_export_mode=2',
+          ]
+
+          option_defaults = [
+              'custom_template/debug=""',
+              'custom_template/release=""',
+              'gradle_build/use_gradle_build=true',
+              'gradle_build/gradle_build_directory=""',
+              'gradle_build/android_source_template=""',
+              'gradle_build/compress_native_libraries=false',
+              'gradle_build/export_format=0',
+              'gradle_build/min_sdk="24"',
+              'gradle_build/target_sdk="34"',
+              'architectures/armeabi-v7a=false',
+              'architectures/arm64-v8a=true',
+              'architectures/x86=false',
+              'architectures/x86_64=false',
+              'version/code=1',
+              'version/name="1.0"',
+              'package/unique_name="com.example.pocketmodelstudio"',
+              'package/name="Pocket Model Studio"',
+          ]
+
+          def ensure_section(header, defaults):
+              global lines
+
+              starts = [
+                  i for i, line in enumerate(lines)
+                  if line.strip() == header
+              ]
+
+              if not starts:
+                  if lines and lines[-1].strip():
+                      lines.append("")
+                  lines.append(header)
+                  lines.extend(defaults)
+                  return
+
+              start = starts[0]
+              end = len(lines)
+
+              for i in range(start + 1, len(lines)):
+                  if re.fullmatch(r"\[[^\]]+\]", lines[i].strip()):
+                      end = i
+                      break
+
+              existing = set()
+              for line in lines[start + 1:end]:
+                  if "=" in line and not line.lstrip().startswith(";"):
+                      existing.add(line.split("=", 1)[0].strip())
+
+              missing = [
+                  item for item in defaults
+                  if item.split("=", 1)[0] not in existing
+              ]
+
+              if missing:
+                  lines[end:end] = missing
+
+          ensure_section(root_header, root_defaults)
+          ensure_section(options_header, option_defaults)
+
+          config.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+          print("Android export preset is ready:")
+          print(config.read_text(encoding="utf-8"))
+          PY
+
+      - name: Validate Android export preset
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          PRESET="$PROJECT_DIR/export_presets.cfg"
+
+          test -s "$PRESET"
+          grep -Fq 'name="Android"' "$PRESET"
+          grep -Fq 'platform="Android"' "$PRESET"
+          grep -Fq 'include_filter=' "$PRESET"
+
+          echo "Android export preset validated."
 
       - name: Export Android Debug APK
         shell: bash
